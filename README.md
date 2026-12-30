@@ -4,11 +4,56 @@
 
 Deterministic reproduction of concurrency bugs on a real Postgres.
 
-A race condition usually shows up once in a thousand runs. Here the test decides the order in
-which two workers run, so each bug happens **every time**, and each fix can be shown to work.
+Whether a race condition shows up depends on timing. Here the test decides the order in which
+two workers run, so each bug happens **every time**, and each fix can be checked against it.
 
 It works two ways: you write the order by hand, or the **explorer tries every order** and
 tells you which one breaks your code.
+
+## On Apache Airflow code
+
+[apache/airflow#79497](https://github.com/apache/airflow/pull/79497) (open when this was run, at
+commit `d849eabf`) fails paused Dag runs that are past their timeout. While reviewing it I reported
+that two schedulers could leave such a run successful. Given the two sweeps and one rule, "this
+run must end up `failed`", the explorer produces the failing order on the unchanged code:
+
+```
+explorer: 28 of 30 schedules leave the run not failed (preemptions <= 2)
+   1. A: SELECT dag_run+task_instance
+   2. A: SELECT dag_run+task_instance FOR UPDATE OF task_instance
+   3. A: UPDATE dag_run
+   4. A: UPDATE task_instance
+   5. A: SELECT dag_run
+   6. B: SELECT dag_run+task_instance
+   7. B: SELECT dag_run+task_instance FOR UPDATE OF task_instance      (waits for A)
+   8. A: COMMIT
+   9. B: SELECT dag_run+task_instance
+  10. B: SELECT task_instance
+  11. B: UPDATE dag_run
+  12. B: COMMIT
+```
+
+B decides from the run state it read before A committed. With the fix I suggested in the review
+(read the run state again under a row lock):
+
+| | Pull request | With the fix |
+|---|---|---|
+| Explorer: schedules that leave the run not failed | 28 of 30 | 0 of 46 |
+| Both sweeps started at the same moment, 200 times | 200 of 200 (`success`) | 0 of 200 |
+
+This race does **not** need the explorer to be triggered: starting both sweeps together hits it
+every time. What the explorer adds here is the exact order of statements, the same on every run,
+and a check of the fix across many orders, not only the simultaneous start.
+
+The run uses SQLAlchemy engine events ([`interleave/alchemy.py`](interleave/alchemy.py)), so
+Airflow's code is not modified. See
+[`examples/airflow_paused_timeout`](examples/airflow_paused_timeout). From the root of an Airflow
+development checkout at that commit (with `psycopg2-binary` and `asyncpg` installed, and a local
+PostgreSQL service):
+
+```bash
+bash /path/to/interleave/examples/airflow_paused_timeout/run.sh
+```
 
 ## The explorer
 
@@ -96,11 +141,9 @@ sequenceDiagram
 
 ## Where this came from
 
-While reviewing [apache/airflow#79497](https://github.com/apache/airflow/pull/79497), I
-reported a race in which a second scheduler could mark a timed-out run as successful, and
-reproduced it by forcing the order of two database connections. This project turns that
-technique into a small reusable tool. `interleave/runs.py` is a simplified model of the race,
-not Airflow code.
+The review above came first: I found the race by reading the code and reproduced it by forcing
+the order of two database connections. This project turns that technique into a small reusable
+tool. `interleave/runs.py` is a simplified model of the race, not Airflow code.
 
 ## Run it
 
@@ -120,6 +163,10 @@ Set `DATABASE_URL` to use another database. The tests drop and recreate the tabl
 - "No failing schedule" holds for that scenario, at the level of whole statements. It is not a
   proof about other inputs, or about what Postgres does inside one statement.
 - The number of schedules grows very fast, so keep scenarios to two or three short workers.
+  `max_preemptions` bounds how often a schedule switches away from a worker that could continue
+  (context bounding, as in Microsoft's CHESS); bugs that need more switches are missed.
+- With SQLAlchemy, workers stop only at statements that name the watched tables and at the
+  following commit. For Airflow: `dag_run` and `task_instance`, with at most 2 preemptions.
 - The explorer only sees database access made through the connection it hands out, and the
   code under test must behave the same way each time it sees the same data.
 - In hand-written tests, `Blocked` is detected by a timeout.

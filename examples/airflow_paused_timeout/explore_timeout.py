@@ -97,7 +97,7 @@ def test_explore_paused_timeout(dag_maker, session):
         lines.append(str(report.simplest))
 
     # The same race left to chance: start both sweeps at once, many times.
-    lost = 0
+    lost, states = 0, set()
     started = time.monotonic()
     for _ in range(repeat):
         setup()
@@ -112,8 +112,13 @@ def test_explore_paused_timeout(dag_maker, session):
             thread.start()
         for thread in threads:
             thread.join()
-        lost += final_state() != "failed"
-    lines.append(f"by chance: {lost} of {repeat} runs not failed ({time.monotonic() - started:.1f}s)")
+        state = final_state()
+        states.add(state)
+        lost += state != "failed"
+    lines.append(
+        f"by chance: {lost} of {repeat} runs not failed, final states {sorted(states)} "
+        f"({time.monotonic() - started:.1f}s)"
+    )
 
     result = "\n".join(lines)
     with open("/tmp/explore.txt", "w") as out:
