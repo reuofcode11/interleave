@@ -102,3 +102,23 @@ def complete(conn: psycopg.Connection, claimed: Claim, result: str) -> bool:
     """Fixed: the check and the write are one statement, so nothing can happen in between."""
     query = FINISH + " AND status = 'running' AND attempts = %s RETURNING id"
     return conn.execute(query, (result, claimed.job_id, claimed.token)).fetchone() is not None
+
+
+def _cancel(conn: psycopg.Connection, job_ids: list[int], pause: Pause) -> None:
+    with conn.transaction():
+        for position, job_id in enumerate(job_ids):
+            conn.execute("SELECT id FROM jobs WHERE id = %s FOR UPDATE", (job_id,))
+            if position == 0:
+                pause("first_locked")
+        for job_id in job_ids:
+            conn.execute("UPDATE jobs SET status = 'cancelled' WHERE id = %s", (job_id,))
+
+
+def cancel_as_given(conn: psycopg.Connection, job_ids: list[int], pause: Pause = _no_pause) -> None:
+    """Broken: two callers that list the same jobs in opposite order can deadlock."""
+    _cancel(conn, job_ids, pause)
+
+
+def cancel(conn: psycopg.Connection, job_ids: list[int], pause: Pause = _no_pause) -> None:
+    """Fixed: everyone locks in the same order, so a cycle of waits cannot form."""
+    _cancel(conn, sorted(job_ids), pause)

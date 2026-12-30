@@ -97,9 +97,11 @@ class Harness:
         return self
 
     def __exit__(self, *exc_info: object) -> None:
-        for worker in self._workers:
-            if worker._started:
-                try:
-                    worker.finish()
-                except Exception:  # the test already has its own failure to report
-                    pass
+        # Two passes: a worker that waits on another's lock can only end after that one has.
+        for _ in range(2):
+            for worker in self._workers:
+                if worker._started and worker._outcome is None:
+                    try:
+                        worker.finish()
+                    except Exception:  # the test already has its own failure to report
+                        pass
