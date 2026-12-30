@@ -3,8 +3,8 @@ import os
 import psycopg
 import pytest
 
+from interleave import jobs, runs
 from interleave.harness import Harness
-from interleave.jobs import SCHEMA
 
 DSN = os.environ.get("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/postgres")
 
@@ -27,7 +27,8 @@ def connect():
 @pytest.fixture
 def db(connect):
     conn = connect()
-    conn.execute(SCHEMA)
+    conn.execute(jobs.SCHEMA)
+    conn.execute(runs.SCHEMA)
     return conn
 
 
