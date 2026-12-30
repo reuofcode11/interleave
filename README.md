@@ -14,8 +14,15 @@ tells you which one breaks your code.
 
 [apache/airflow#79497](https://github.com/apache/airflow/pull/79497) (open when this was run, at
 commit `d849eabf`) fails paused Dag runs that are past their timeout. While reviewing it I reported
-that two schedulers could leave such a run successful. Given the two sweeps and one rule, "this
-run must end up `failed`", the explorer produces the failing order on the unchanged code:
+that two schedulers could leave such a run successful.
+
+**I found the race while reviewing the PR, then used the tool to check my fix against 46 schedules
+of the real Airflow code.** Those are not all possible schedules: only the ones with at most two
+preemptions (switching away from a scheduler that could have continued), with stops only at
+statements that touch `dag_run` or `task_instance` and at the commits after them.
+
+Given the two sweeps and one rule, "this run must end up `failed`", the tool also reproduces the
+failing order on the unchanged code:
 
 ```
 explorer: 28 of 30 schedules leave the run not failed (preemptions <= 2)
@@ -38,7 +45,7 @@ B decides from the run state it read before A committed. With the fix I suggeste
 
 | | Pull request | With the fix |
 |---|---|---|
-| Explorer: schedules that leave the run not failed | 28 of 30 | 0 of 46 |
+| Explorer (at most 2 preemptions, `dag_run` and `task_instance` only): run not failed | 28 of 30 | 0 of 46 |
 | Both sweeps started at the same moment, 200 times | 200 of 200 (`success`) | 0 of 200 |
 
 This race does **not** need the explorer to be triggered: starting both sweeps together hits it
