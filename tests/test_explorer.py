@@ -201,3 +201,13 @@ def test_savepoints_are_named_in_the_steps(connect):
 
     report = explore(connect, _one_job, {"A": nested}, invariant=lambda conn, results: True)
     assert [sql for _, sql in report.failures[0].steps] == ["SELECT 1", "RELEASE SAVEPOINT", "ROLLBACK"]
+
+
+def test_a_connection_without_autocommit_is_refused_at_once(connect):
+    def without_autocommit():
+        conn = connect()
+        conn.autocommit = False
+        return conn
+
+    with pytest.raises(ValueError, match="autocommit"):
+        explore(without_autocommit, _one_job, {"A": jobs.claim}, invariant=lambda conn, results: True)

@@ -7,8 +7,8 @@ Deterministic reproduction of concurrency bugs on a real Postgres.
 Whether a race condition shows up depends on timing. Here the test decides the order in which
 two workers run, so each bug happens **every time**, and each fix can be checked against it.
 
-It works two ways: you write the order by hand, or the **explorer tries every order** and
-tells you which one breaks your code.
+It works two ways: you write the order by hand, or the **explorer tries every order, or every
+order within a bound,** and tells you which one breaks your code.
 
 ## Why not just run it many times?
 
@@ -183,6 +183,14 @@ The review above came first: I found the race by reading the code and reproduced
 the order of two database connections. This project turns that technique into a small reusable
 tool. `interleave/runs.py` is a simplified model of the race, not Airflow code.
 
+## How do you know the explorer is right?
+
+[`tests/test_against_free_running.py`](tests/test_against_free_running.py) generates 15 small
+random programs for two workers. For each, it collects the outcomes the explorer reaches and the
+outcomes of 40 free runs with random delays. A free run must never reach an outcome the explorer
+missed. A second test forbids preemptions on purpose and checks that outcomes then go missing, so
+the comparison is able to fail. This is evidence, not a proof.
+
 ## Related work
 
 Other tools do this, with much more than is here:
@@ -217,11 +225,12 @@ Set `DATABASE_URL` to use another database. The tests drop and recreate the tabl
   `max_preemptions` bounds how often a schedule switches away from a worker that could continue
   (context bounding, as in Microsoft's CHESS); bugs that need more switches are missed.
 - With SQLAlchemy, workers stop only at statements that name the watched tables and at the
-  following commit. For Airflow: `dag_run` and `task_instance`, with at most 2 preemptions.
+  following commit or rollback. For Airflow: `dag_run` and `task_instance`, with at most 2 preemptions.
 - The explorer only sees database access made through the connection it hands out, and the
   code under test must behave the same way each time it sees the same data.
 - In hand-written tests, `Blocked` is detected by a timeout.
-- All scenarios use Postgres's default isolation level, `READ COMMITTED`.
+- The scenarios in the tables use Postgres's default isolation level, `READ COMMITTED`.
+- `connect()` must return psycopg connections opened with `autocommit=True`.
 - The job queue is a teaching model: leases are not renewed by a heartbeat.
 
 Systematically exploring interleavings is an established testing idea; this is a compact

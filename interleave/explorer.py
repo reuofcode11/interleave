@@ -133,6 +133,9 @@ def explore(
     would retry, say) does not fail the schedule. It is missing from the invariant's results.
     """
     control = connect()
+    if not control.autocommit:
+        control.close()
+        raise ValueError("connect() must return connections opened with autocommit=True")
     try:
         return search(
             names=list(workers),
