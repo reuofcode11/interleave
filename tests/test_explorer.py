@@ -1,0 +1,97 @@
+"""The explorer finds each bug by itself and finds nothing in the fixed versions."""
+
+from functools import partial
+
+import pytest
+
+from interleave import jobs, runs
+from interleave.explorer import explore
+
+
+def _two_jobs(conn):
+    conn.execute(jobs.SCHEMA)
+    jobs.add_job(conn)
+    jobs.add_job(conn)
+
+
+def _one_job(conn):
+    conn.execute(jobs.SCHEMA)
+    jobs.add_job(conn)
+
+
+def _expired_claim(conn):
+    _one_job(conn)
+    jobs.claim(conn, "A")
+    conn.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 second'")
+
+
+def _one_run(conn):
+    conn.execute(runs.SCHEMA)
+    runs.start_run(conn)
+
+
+def _value(conn, query):
+    return conn.execute(query).fetchone()[0]
+
+
+def _claims(connect, claim_job):
+    return explore(
+        connect,
+        setup=_one_job,
+        workers={"A": partial(claim_job, worker="A"), "B": partial(claim_job, worker="B")},
+        invariant=lambda conn, results: _value(conn, "SELECT attempts FROM jobs") == 1,
+    )
+
+
+def _completions(connect, finish_old_claim):
+    def take_over(conn):
+        claimed = jobs.claim(conn, "B")
+        return claimed and jobs.complete(conn, claimed, "from B")
+
+    return explore(
+        connect,
+        setup=_expired_claim,
+        workers={"A": lambda conn: finish_old_claim(conn, jobs.Claim(1, 1), "from A"), "B": take_over},
+        # If B reported success, B's result is the one that must be stored.
+        invariant=lambda conn, results: not results["B"] or _value(conn, "SELECT result FROM jobs") == "from B",
+    )
+
+
+def _verdicts(connect, finalize):
+    return explore(
+        connect,
+        setup=_one_run,
+        workers={"finalizer": lambda conn: finalize(conn, 1), "timeout": lambda conn: runs.time_out(conn, 1)},
+        invariant=lambda conn, results: not results["timeout"] or _value(conn, "SELECT status FROM runs") == "failed",
+    )
+
+
+def _cancellations(connect, cancel_jobs):
+    return explore(
+        connect,
+        setup=_two_jobs,
+        workers={"A": lambda conn: cancel_jobs(conn, [1, 2]), "B": lambda conn: cancel_jobs(conn, [2, 1])},
+        invariant=lambda conn, results: True,  # the failure here is an aborted worker
+    )
+
+
+SCENARIOS = [
+    pytest.param(_claims, jobs.claim_naive, jobs.claim, id="double-claim"),
+    pytest.param(_completions, jobs.complete_naive, jobs.complete, id="stale-worker"),
+    pytest.param(_completions, jobs.complete_check_then_write, jobs.complete, id="check-then-write"),
+    pytest.param(_verdicts, runs.finalize_naive, runs.finalize_locked, id="verdict-lock"),
+    pytest.param(_verdicts, runs.finalize_naive, runs.finalize_conditional, id="verdict-conditional"),
+    pytest.param(_cancellations, jobs.cancel_as_given, jobs.cancel, id="deadlock"),
+]
+
+
+@pytest.mark.parametrize(("scenario", "broken", "fixed"), SCENARIOS)
+def test_explorer_finds_the_bug_and_clears_the_fix(connect, scenario, broken, fixed):
+    before = scenario(connect, broken)
+    after = scenario(connect, fixed)
+    print(f"\nbroken: {len(before.failures)} of {before.schedules} schedules fail")
+    print(before.failures[0] if before.failures else "")
+    print(f"fixed: {len(after.failures)} of {after.schedules} schedules fail")
+
+    assert before.failures
+    assert not after.failures, str(after.failures[0])

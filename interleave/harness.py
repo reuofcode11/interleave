@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -59,6 +60,31 @@ class Worker:
         else:
             self._outcome = (kind, value)
         return kind, value
+
+    def advance(self, is_blocked: Callable[[], bool]) -> tuple[str, Any]:
+        """Like one step, but return ``("blocked", None)`` as soon as the database says it waits."""
+        if self._outcome is not None:
+            return self._outcome
+        if not self._started:
+            self._started = True
+            self._thread.start()
+        elif self._paused:
+            self._paused = False
+            self._resume.release()
+        deadline = time.monotonic() + self._timeout
+        while time.monotonic() < deadline:
+            try:
+                kind, value = self._events.get(timeout=0.002)
+            except queue.Empty:
+                if is_blocked():
+                    return "blocked", None
+                continue
+            if kind == "paused":
+                self._paused = True
+            else:
+                self._outcome = (kind, value)
+            return kind, value
+        raise Blocked(f"worker {self.name} neither progressed nor waits on a lock")
 
     def run_to(self, label: str) -> None:
         """Run until the worker pauses at ``label``."""
