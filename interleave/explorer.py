@@ -19,20 +19,34 @@ from interleave.harness import Worker
 
 
 class SteppedConnection:
-    """A psycopg connection that pauses before each statement and each commit."""
+    """A psycopg connection that pauses before each statement, commit and rollback.
+
+    A rollback that follows a failed statement is not a step: it has no locks left to release.
+   """
 
     def __init__(self, conn: Any, pause: Callable[[str], None]) -> None:
         self._conn = conn
         self._pause = pause
+        self._aborted = False  # Postgres drops the locks as soon as a statement fails
 
     def execute(self, query: str, params: Any = ()) -> Any:
         self._pause(" ".join(query.split()))
-        return self._conn.execute(query, params) if params else self._conn.execute(query)
+        try:
+            return self._conn.execute(query, params) if params else self._conn.execute(query)
+        except Exception:
+            self._aborted = True
+            raise
 
     @contextlib.contextmanager
     def transaction(self):
+        self._aborted = False
         with self._conn.transaction():
-            yield
+            try:
+                yield
+            except Exception:
+                if not self._aborted:
+                    self._pause("ROLLBACK")  # the locks are held until it runs
+                raise
             self._pause("COMMIT")
 
 
@@ -52,6 +66,8 @@ class Failure:
 class Report:
     schedules: int = 0
     failures: list[Failure] = field(default_factory=list)
+    complete: bool = True
+    """False when ``limit`` stopped the search: no failures then proves nothing."""
 
     @property
     def simplest(self) -> Failure:
@@ -112,7 +128,8 @@ def search(names, setup, start, check, limit=5000, max_preemptions=None) -> Repo
     pending: list[list[str]] = [[]]
     while pending:
         if report.schedules == limit:
-            raise RuntimeError(f"more than {limit} schedules; lower max_preemptions")
+            report.complete = False
+            break
         prefix = pending.pop()
         setup()
         choices, failure = _run(names, start(), check, prefix)

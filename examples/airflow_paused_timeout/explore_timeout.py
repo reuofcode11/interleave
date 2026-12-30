@@ -93,6 +93,8 @@ def test_explore_paused_timeout(dag_maker, session):
         f"explorer: {len(report.failures)} of {report.schedules} schedules leave the run not failed "
         f"(preemptions <= {bound}, {time.monotonic() - started:.1f}s)"
     ]
+    if not report.complete:
+        lines.append("INCOMPLETE: the schedule limit was reached")
     if report.failures:
         lines.append(str(report.simplest))
 

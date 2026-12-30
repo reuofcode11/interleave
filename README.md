@@ -59,13 +59,16 @@ development checkout at that commit (with `psycopg2-binary` and `asyncpg` instal
 PostgreSQL service):
 
 ```bash
-bash /path/to/interleave/examples/airflow_paused_timeout/run.sh
+export AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://USER:PASSWORD@localhost:5432/THROWAWAY_DB
+bash /path/to/interleave/examples/airflow_paused_timeout/run.sh   # wipes that database
 ```
 
 ## The explorer
 
-The code under test needs no changes. It gets a connection that stops before every statement
-and every commit, and the explorer runs each possible schedule on a fresh database:
+The code under test needs no changes **if it reaches the database through `execute()` and
+`transaction()`** (psycopg; `cursor()` and other methods are not supported) or through a
+SQLAlchemy engine. It is stopped before each statement, commit and rollback, and the explorer
+runs each possible schedule on a fresh database:
 
 ```python
 report = explore(
@@ -151,6 +154,19 @@ sequenceDiagram
 The review above came first: I found the race by reading the code and reproduced it by forcing
 the order of two database connections. This project turns that technique into a small reusable
 tool. `interleave/runs.py` is a simplified model of the race, not Airflow code.
+
+## Related work
+
+Other tools do this, with much more than is here:
+
+- [PgLoom](https://github.com/Voskan/pgloom) is a proxy in front of Postgres, so it works with any
+  language. It also uses `pg_blocking_pids`, skips redundant schedules (DPOR) and replays
+  failures.
+- [frontrun](https://github.com/lucaswiman/frontrun) is a Python concurrency testing library with
+  DPOR and support for SQLAlchemy code on Postgres.
+
+For real use, look at those first. `interleave` is a small implementation that can be read in one
+sitting, built to learn how this works and to check one fix in a real pull request.
 
 ## Run it
 

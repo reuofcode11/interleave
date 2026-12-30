@@ -94,6 +94,7 @@ def test_explorer_finds_the_bug_and_clears_the_fix(connect, scenario, broken, fi
     print(f"fixed: {len(after.failures)} of {after.schedules} schedules fail")
 
     assert before.failures
+    assert after.complete
     assert not after.failures, str(after.failures[0])
 
 
@@ -102,3 +103,26 @@ def test_two_preemptions_are_enough_for_these_bugs(connect, scenario, broken, fi
     monkeypatch.setitem(globals(), "explore", partial(explore, max_preemptions=2))
     assert scenario(connect, broken).failures
     assert not scenario(connect, fixed).failures
+
+
+def test_reaching_the_limit_keeps_what_was_found(connect):
+    report = explore(
+        connect,
+        setup=_one_job,
+        workers={"A": partial(jobs.claim_naive, worker="A"), "B": partial(jobs.claim_naive, worker="B")},
+        invariant=lambda conn, results: _value(conn, "SELECT attempts FROM jobs") == 1,
+        limit=3,
+    )
+    assert report.schedules == 3
+    assert not report.complete
+    assert report.failures
+
+
+def test_a_rollback_is_its_own_step(connect):
+    def give_up(conn):
+        with conn.transaction():
+            conn.execute("SELECT 1")
+            raise ValueError("changed my mind")
+
+    report = explore(connect, _one_job, {"A": give_up}, invariant=lambda conn, results: True)
+    assert [sql for _, sql in report.failures[0].steps] == ["SELECT 1", "ROLLBACK"]

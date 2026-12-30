@@ -1,7 +1,7 @@
 """Explore schedules of code that uses SQLAlchemy, on PostgreSQL, without changing it.
 
 Engine events stop a worker thread before each statement that touches one of ``tables``
-and before the commit that follows. Other statements run without stopping.
+and before the commit or rollback that follows. Other statements run without stopping.
 """
 
 from __future__ import annotations
@@ -46,6 +46,7 @@ def explore(
         if getattr(local, "pause", None) is None:
             return
         remember_backend(conn)  # any statement may wait on a lock, watched or not
+        local.aborted = False
         if watched.search(statement):
             local.dirty = True
             local.pause(describe(statement, tables))
@@ -57,13 +58,21 @@ def explore(
         local.dirty = False
         local.pause("COMMIT")
 
-    def after_rollback(conn):
+    def before_rollback(conn):
+        if getattr(local, "pause", None) is None or not local.dirty:
+            return
         local.dirty = False
+        if not local.aborted:  # after a failed statement the locks are already gone
+            remember_backend(conn)
+            local.pause("ROLLBACK")
+
+    def failed_statement(context):
+        local.aborted = True
 
     class Run:
         def target(self, name: str):
             def body(pause):
-                local.name, local.pause, local.dirty = name, pause, False
+                local.name, local.pause, local.dirty, local.aborted = name, pause, False, False
                 try:
                     return workers[name]()
                 finally:
@@ -83,7 +92,8 @@ def explore(
     listeners = [
         ("before_cursor_execute", before_statement),
         ("commit", before_commit),
-        ("rollback", after_rollback),
+        ("rollback", before_rollback),
+        ("handle_error", failed_statement),
     ]
     for name, listener in listeners:
         event.listen(engine, name, listener)
