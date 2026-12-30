@@ -46,7 +46,7 @@ B decides from the run state it read before A committed. With the fix I suggeste
 | | Pull request | With the fix |
 |---|---|---|
 | Explorer (at most 2 preemptions, `dag_run` and `task_instance` only): run not failed | 28 of 30 | 0 of 46 |
-| Both sweeps started at the same moment, 200 times | 200 of 200 (`success`) | 0 of 200 |
+| Both sweeps started at the same moment, 1000 times | 1000 of 1000 (`success`) | 0 of 1000 |
 
 This race does **not** need the explorer to be triggered: starting both sweeps together hits it
 every time. What the explorer adds here is the exact order of statements, the same on every run,
