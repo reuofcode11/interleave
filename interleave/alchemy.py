@@ -32,6 +32,7 @@ def explore(
     tables: tuple[str, ...],
     limit: int = 5000,
     max_preemptions: int | None = 2,
+    allowed_errors: tuple[type[BaseException], ...] = (),
 ) -> Report:
     """Run the schedules of ``workers`` and report those that raise or break ``invariant``."""
     watched = re.compile(r"\b(" + "|".join(map(re.escape, tables)) + r")\b")
@@ -86,6 +87,9 @@ def explore(
             query = text("SELECT cardinality(pg_blocking_pids(:pid))")
             return control.execute(query, {"pid": pids[name]}).scalar() > 0
 
+        def release(self, name: str) -> None:
+            pass  # the workers own their connections
+
         def close(self) -> None:
             pids.clear()
 
@@ -98,7 +102,7 @@ def explore(
     for name, listener in listeners:
         event.listen(engine, name, listener)
     try:
-        return search(list(workers), setup, Run, invariant, limit, max_preemptions)
+        return search(list(workers), setup, Run, invariant, limit, max_preemptions, allowed_errors)
     finally:
         for name, listener in listeners:
             event.remove(engine, name, listener)

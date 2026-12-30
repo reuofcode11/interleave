@@ -11,11 +11,15 @@ schedules grows exponentially with the number of statements.
 from __future__ import annotations
 
 import contextlib
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from interleave.harness import Worker
+
+
+STUCK_AFTER = 10.0
 
 
 class SteppedConnection:
@@ -28,6 +32,7 @@ class SteppedConnection:
         self._conn = conn
         self._pause = pause
         self._aborted = False  # Postgres drops the locks as soon as a statement fails
+        self._depth = 0
 
     def execute(self, query: str, params: Any = ()) -> Any:
         self._pause(" ".join(query.split()))
@@ -40,16 +45,19 @@ class SteppedConnection:
     @contextlib.contextmanager
     def transaction(self):
         self._aborted = False
+        nested = self._depth > 0
+        self._depth += 1
         try:
             with self._conn.transaction():
                 try:
                     yield
                 except Exception:
                     if not self._aborted:
-                        self._pause("ROLLBACK")  # the locks are held until it runs
+                        self._pause("ROLLBACK TO SAVEPOINT" if nested else "ROLLBACK")  # locks are still held
                     raise
-                self._pause("COMMIT")
+                self._pause("RELEASE SAVEPOINT" if nested else "COMMIT")
         finally:
+            self._depth -= 1
             self._aborted = False  # a failed savepoint leaves the outer transaction usable
 
 
@@ -69,6 +77,8 @@ class Failure:
 class Report:
     schedules: int = 0
     failures: list[Failure] = field(default_factory=list)
+    allowed: int = 0
+    """Schedules in which a worker raised one of ``allowed_errors``."""
     complete: bool = True
     """False when ``limit`` stopped the search: no failures then proves nothing."""
 
@@ -84,13 +94,13 @@ class _PsycopgRun:
     def __init__(self, connect, control, workers) -> None:
         self._control = control
         self._workers = workers
-        self._connections: list[Any] = []
+        self._connections: dict[str, Any] = {}
         self._pids: dict[str, int] = {}
         self._connect = connect
 
     def target(self, name: str):
         conn = self._connect()
-        self._connections.append(conn)
+        self._connections[name] = conn
         conn.execute("SET deadlock_timeout = '50ms'")  # needs a superuser; test databases have one
         self._pids[name] = conn.execute("SELECT pg_backend_pid()").fetchone()[0]
         function = self._workers[name]
@@ -100,8 +110,11 @@ class _PsycopgRun:
         query = "SELECT cardinality(pg_blocking_pids(%s))"
         return self._control.execute(query, (self._pids[name],)).fetchone()[0] > 0
 
+    def release(self, name: str) -> None:
+        self._connections[name].close()
+
     def close(self) -> None:
-        for conn in self._connections:
+        for conn in self._connections.values():
             conn.close()
 
 
@@ -120,15 +133,18 @@ def explore(
     would retry, say) does not fail the schedule. It is missing from the invariant's results.
     """
     control = connect()
-    return search(
-        names=list(workers),
-        setup=lambda: setup(control),
-        start=lambda: _PsycopgRun(connect, control, workers),
-        check=lambda results: invariant(control, results),
-        limit=limit,
-        max_preemptions=max_preemptions,
-        allowed_errors=allowed_errors,
-    )
+    try:
+        return search(
+            names=list(workers),
+            setup=lambda: setup(control),
+            start=lambda: _PsycopgRun(connect, control, workers),
+            check=lambda results: invariant(control, results),
+            limit=limit,
+            max_preemptions=max_preemptions,
+            allowed_errors=allowed_errors,
+        )
+    finally:
+        control.close()
 
 
 def search(names, setup, start, check, limit=5000, max_preemptions=None, allowed_errors=()) -> Report:
@@ -141,8 +157,9 @@ def search(names, setup, start, check, limit=5000, max_preemptions=None, allowed
             break
         prefix = pending.pop()
         setup()
-        choices, failure = _run(names, start(), check, prefix, allowed_errors)
+        choices, failure, allowed = _run(names, start(), check, prefix, allowed_errors)
         report.schedules += 1
+        report.allowed += allowed
         if failure:
             report.failures.append(failure)
         # Every decision made beyond the prefix opens one new branch per option not taken.
@@ -191,9 +208,18 @@ def _run(names, run, check, prefix, allowed_errors):
             running[name] = Worker(name, run.target(name), 30.0)
             advance(name)  # stops before the first statement, so nothing has happened yet
 
+        stuck_since = None
         while len(results) + len(errors) < len(names):
             options = [name for name in names if name in next_sql and name not in blocked]
-            if options:
+            if not options:
+                stuck_since = stuck_since or time.monotonic()
+                if time.monotonic() - stuck_since > STUCK_AFTER:
+                    for finished in [*results, *errors]:
+                        run.release(finished)  # its open transaction holds the lock
+                    raise RuntimeError(f"{sorted(blocked)} wait on a lock nobody releases; is a transaction left open?")
+                time.sleep(0.002)
+            else:
+                stuck_since = None
                 position = len(choices)
                 if position < len(prefix):
                     name = prefix[position]
@@ -210,6 +236,9 @@ def _run(names, run, check, prefix, allowed_errors):
             for name in [n for n in names if n in blocked]:
                 if not run.waits(name):
                     advance(name)
+        unseen = sorted(set(results) - {name for name, _ in steps})
+        if unseen:
+            raise RuntimeError(f"{unseen} never stopped at a statement: check the connection or `tables`")
     finally:
         for _ in range(2):
             for worker in running.values():
@@ -217,6 +246,11 @@ def _run(names, run, check, prefix, allowed_errors):
                     worker.finish()
         run.close()
 
-    unexpected = any(not isinstance(error, allowed_errors) for error in errors.values())
-    broken = unexpected or not check(results)
-    return choices, Failure(steps, errors, _preemptions(choices)) if broken else None
+    # SQLAlchemy wraps the driver's error and keeps it in ``orig``.
+    expected = [
+        isinstance(error, allowed_errors) or isinstance(getattr(error, "orig", None), allowed_errors)
+        for error in errors.values()
+    ]
+    broken = not all(expected) or not check(results)
+    failure = Failure(steps, errors, _preemptions(choices)) if broken else None
+    return choices, failure, any(expected)

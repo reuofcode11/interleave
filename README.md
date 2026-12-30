@@ -12,20 +12,22 @@ tells you which one breaks your code.
 
 ## Why not just run it many times?
 
-The broken versions, with both workers started at the same moment 1000 times (one measurement
-on a GitHub Codespace; the numbers change from machine to machine and run to run):
+The broken versions, run 1000 times without the explorer. Each worker starts at the same moment,
+or first waits a random delay of up to 3 or 10 ms (one measurement on a GitHub Codespace; the
+numbers change from machine to machine and run to run):
 
-| Bug | Fails by chance | Explorer: failing schedules, the same on every run |
-|---|---|---|
-| Stale worker, no check | **2 of 1000** | 1 of 5 |
-| Stale worker, check then write | **7 of 1000** | 3 of 25 |
-| Overwritten verdict | 13 of 1000 | 3 of 20 |
-| Deadlock | 773 of 1000 | 4 of 12 |
-| Double claim | 993 of 1000 | 12 of 14 |
+| Bug | Same moment | Up to 3 ms | Up to 10 ms | Explorer: failing schedules, the same on every run |
+|---|---|---|---|---|
+| **Stale worker, check then write** | **7** | **11** | **7** | 3 of 25 |
+| Stale worker, no check | 3 | 78 | 310 | 1 of 5 |
+| Overwritten verdict | 13 | 71 | 37 | 3 of 20 |
+| Deadlock | 753 | 202 | 64 | 4 of 12 |
+| Double claim | 993 | 725 | 396 | 12 of 14 |
 
-A test that fails twice in a thousand runs is one that passes when it matters. Some bugs, like
-the last two, show up without any tool. The fixed versions failed 0 of 1000 times. To measure on
-your machine: `python examples/by_chance.py 1000`.
+The first row is the case for the tool: about 1 run in 100 fails, with or without random delays,
+so a test that relies on luck usually passes. Other bugs are much easier to hit once the right
+delay is chosen, and some need no tool at all. The fixed versions failed 0 times in every column.
+To measure on your machine: `python examples/by_chance.py 1000 10`.
 
 ## On Apache Airflow code
 
@@ -104,6 +106,11 @@ print(report.failures[0])  # the exact statements, in the order that broke it
 | Stale worker, check then write | 3 of 25 | 0 of 5 |
 | Verdict, row lock | 3 of 20 | 0 of 9 |
 | Verdict, conditional write | 3 of 20 | 0 of 20 |
+
+The explorer raises an error instead of reporting success when a worker never stopped at a
+statement (it used its own connection, or `tables` is wrong) or when workers wait on a lock that
+nobody will release. It cannot notice a worker that sends only **some** of its statements through
+another connection.
 
 Under `SERIALIZABLE`, Postgres refusing a transaction is not a bug: pass
 `allowed_errors=(psycopg.errors.SerializationFailure,)` and only other errors, or a broken

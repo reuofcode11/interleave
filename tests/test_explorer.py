@@ -164,4 +164,40 @@ def test_an_allowed_error_is_not_a_failure(connect):
     assert run().failures  # without the option, Postgres refusing a transaction looks like a bug
     report = run(allowed_errors=(psycopg.errors.SerializationFailure,))
     assert report.complete
+    assert report.allowed
     assert not report.failures, str(report.failures[0])
+
+
+def test_a_worker_that_bypasses_the_explorer_is_an_error_not_a_pass(connect):
+    def own_connection(conn):
+        return jobs.claim_naive(connect(), "B")
+
+    with pytest.raises(RuntimeError, match="never stopped"):
+        explore(
+            connect,
+            setup=_one_job,
+            workers={"A": partial(jobs.claim_naive, worker="A"), "B": own_connection},
+            invariant=lambda conn, results: True,
+        )
+
+
+def test_a_transaction_left_open_is_an_error_not_a_hang(connect, monkeypatch):
+    monkeypatch.setattr("interleave.explorer.STUCK_AFTER", 0.5)
+
+    def leave_open(conn):
+        conn.execute("BEGIN")
+        conn.execute("UPDATE jobs SET attempts = attempts + 1")
+
+    with pytest.raises(RuntimeError, match="nobody releases"):
+        explore(connect, _one_job, {"A": leave_open, "B": leave_open}, invariant=lambda conn, results: True)
+
+
+def test_savepoints_are_named_in_the_steps(connect):
+    def nested(conn):
+        with conn.transaction():
+            with conn.transaction():
+                conn.execute("SELECT 1")
+            raise ValueError("changed my mind")
+
+    report = explore(connect, _one_job, {"A": nested}, invariant=lambda conn, results: True)
+    assert [sql for _, sql in report.failures[0].steps] == ["SELECT 1", "RELEASE SAVEPOINT", "ROLLBACK"]

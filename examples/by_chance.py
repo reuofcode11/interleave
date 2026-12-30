@@ -1,12 +1,18 @@
 """How often does each broken version fail when both workers just start at the same moment?
 
+With a second argument, each worker first waits a random time up to that many milliseconds:
+
+    python examples/by_chance.py 1000 10
+
 Uses the scenarios of tests/test_explorer.py (same setup, workers and rule) without the
-explorer. Run from the repository root:  python examples/by_chance.py [runs]
+explorer. Run from the repository root:  python examples/by_chance.py [runs] [max delay in ms]
 The numbers depend on the machine. The tables of the test database are dropped.
 """
 
+import random
 import sys
 import threading
+import time
 from pathlib import Path
 
 import psycopg
@@ -18,6 +24,7 @@ import test_explorer  # noqa: E402
 from conftest import DSN  # noqa: E402
 
 RUNS = int(sys.argv[1]) if len(sys.argv) > 1 else 1000
+JITTER = float(sys.argv[2]) / 1000 if len(sys.argv) > 2 else 0.0
 
 
 def connect():
@@ -38,6 +45,8 @@ def by_chance(connect, setup, workers, invariant):
 
         def run(name, barrier=barrier, results=results, errors=errors):
             barrier.wait()
+            if JITTER:
+                time.sleep(random.uniform(0, JITTER))
             try:
                 results[name] = workers[name](connections[name])
             except Exception as error:

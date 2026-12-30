@@ -1,5 +1,6 @@
 """The SQLAlchemy adapter finds a lost update and finds nothing once the row is locked."""
 
+import psycopg
 import pytest
 from sqlalchemy import create_engine, text
 
@@ -58,3 +59,26 @@ def test_a_rollback_is_its_own_step(engine):
 
     report = explore(engine, setup, {"A": give_up}, lambda results: True, tables=("counter",))
     assert [sql for _, sql in report.failures[0].steps] == ["UPDATE counter", "ROLLBACK"]
+
+
+def test_a_wrong_table_name_is_an_error_not_a_pass(engine):
+    def read():
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+
+    with pytest.raises(RuntimeError, match="never stopped"):
+        explore(engine, lambda: None, {"A": read}, lambda results: True, tables=("no_such_table",))
+
+
+def test_an_allowed_error_is_recognised_through_the_wrapper(engine):
+    def divide():
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 'table_x', 1 / 0"))
+
+    def run(**options):
+        return explore(engine, lambda: None, {"A": divide}, lambda results: True, tables=("table_x",), **options)
+
+    assert run().failures
+    report = run(allowed_errors=(psycopg.errors.DivisionByZero,))
+    assert report.allowed == 1
+    assert not report.failures
