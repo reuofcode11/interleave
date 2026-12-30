@@ -1,7 +1,11 @@
-"""Try every order in which the SQL statements of several workers can run.
+"""Try the orders in which the SQL statements of several workers can run.
 
-The code under test needs no changes: it receives a connection that stops before every
-statement and before every commit. Each schedule starts from a fresh database state.
+The code under test needs no changes. An adapter stops each worker before a statement
+or a commit, and each schedule starts from a fresh database state.
+
+``max_preemptions`` bounds how often a schedule may switch away from a worker that could
+have gone on (context bounding, as in Microsoft's CHESS). Without it the number of
+schedules grows exponentially with the number of statements.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ from interleave.harness import Worker
 
 
 class SteppedConnection:
-    """A connection that pauses before each statement and each commit."""
+    """A psycopg connection that pauses before each statement and each commit."""
 
     def __init__(self, conn: Any, pause: Callable[[str], None]) -> None:
         self._conn = conn
@@ -36,10 +40,11 @@ class SteppedConnection:
 class Failure:
     steps: list[tuple[str, str]]
     errors: dict[str, BaseException]
+    preemptions: int = 0
 
     def __str__(self) -> str:
         lines = [f"  {number:>2}. {name}: {sql}" for number, (name, sql) in enumerate(self.steps, 1)]
-        lines += [f"  {name} raised {type(error).__name__}" for name, error in self.errors.items()]
+        lines += [f"  {name} raised {type(error).__name__}: {error}" for name, error in self.errors.items()]
         return "\n".join(lines)
 
 
@@ -48,6 +53,38 @@ class Report:
     schedules: int = 0
     failures: list[Failure] = field(default_factory=list)
 
+    @property
+    def simplest(self) -> Failure:
+        """The failing schedule that is easiest to read: fewest preemptions, then fewest steps."""
+        return min(self.failures, key=lambda failure: (failure.preemptions, len(failure.steps)))
+
+
+class _PsycopgRun:
+    """One schedule over raw psycopg connections."""
+
+    def __init__(self, connect, control, workers) -> None:
+        self._control = control
+        self._workers = workers
+        self._connections: list[Any] = []
+        self._pids: dict[str, int] = {}
+        self._connect = connect
+
+    def target(self, name: str):
+        conn = self._connect()
+        self._connections.append(conn)
+        conn.execute("SET deadlock_timeout = '50ms'")  # needs a superuser; test databases have one
+        self._pids[name] = conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+        function = self._workers[name]
+        return lambda pause: function(SteppedConnection(conn, pause))
+
+    def waits(self, name: str) -> bool:
+        query = "SELECT cardinality(pg_blocking_pids(%s))"
+        return self._control.execute(query, (self._pids[name],)).fetchone()[0] > 0
+
+    def close(self) -> None:
+        for conn in self._connections:
+            conn.close()
+
 
 def explore(
     connect: Callable[[], Any],
@@ -55,42 +92,65 @@ def explore(
     workers: dict[str, Callable[[Any], Any]],
     invariant: Callable[[Any, dict[str, Any]], bool],
     limit: int = 5000,
+    max_preemptions: int | None = None,
 ) -> Report:
-    """Run every schedule and report those that raise or break ``invariant``."""
-    report = Report()
+    """Run the schedules of psycopg workers and report those that raise or break ``invariant``."""
     control = connect()
+    return search(
+        names=list(workers),
+        setup=lambda: setup(control),
+        start=lambda: _PsycopgRun(connect, control, workers),
+        check=lambda results: invariant(control, results),
+        limit=limit,
+        max_preemptions=max_preemptions,
+    )
+
+
+def search(names, setup, start, check, limit=5000, max_preemptions=None) -> Report:
+    """Depth-first search over schedules. ``start()`` returns the adapter for one run."""
+    report = Report()
     pending: list[list[str]] = [[]]
     while pending:
         if report.schedules == limit:
-            raise RuntimeError(f"more than {limit} schedules; use a smaller scenario")
+            raise RuntimeError(f"more than {limit} schedules; lower max_preemptions")
         prefix = pending.pop()
-        setup(control)
-        choices, failure = _run(connect, control, workers, invariant, prefix)
+        setup()
+        choices, failure = _run(names, start(), check, prefix)
         report.schedules += 1
         if failure:
             report.failures.append(failure)
         # Every decision made beyond the prefix opens one new branch per option not taken.
         for position in range(len(prefix), len(choices)):
-            taken, options = choices[position]
-            earlier = [choice for choice, _ in choices[:position]]
-            pending.extend(earlier + [other] for other in options if other != taken)
+            _, options = choices[position]
+            earlier = choices[:position]
+            for other in options:
+                if other == choices[position][0]:
+                    continue
+                if max_preemptions is not None:
+                    if _preemptions([*earlier, (other, options)]) > max_preemptions:
+                        continue
+                pending.append([name for name, _ in earlier] + [other])
     return report
 
 
-def _run(connect, control, workers, invariant, prefix):
-    connections, running, pids, next_sql = [], {}, {}, {}
+def _preemptions(choices) -> int:
+    """How many times the schedule left a worker that could still have run."""
+    return sum(
+        previous != name and previous in options
+        for (previous, _), (name, options) in zip(choices, choices[1:])
+    )
+
+
+def _run(names, run, check, prefix):
+    running, next_sql = {}, {}
     results: dict[str, Any] = {}
     errors: dict[str, BaseException] = {}
     steps: list[tuple[str, str]] = []
     choices: list[tuple[str, list[str]]] = []
     blocked: set[str] = set()
 
-    def waits(name: str) -> bool:
-        query = "SELECT cardinality(pg_blocking_pids(%s))"
-        return control.execute(query, (pids[name],)).fetchone()[0] > 0
-
     def advance(name: str) -> None:
-        kind, value = running[name].advance(lambda: waits(name))
+        kind, value = running[name].advance(lambda: run.waits(name))
         blocked.discard(name)
         if kind == "blocked":
             blocked.add(name)
@@ -101,33 +161,35 @@ def _run(connect, control, workers, invariant, prefix):
             (results if kind == "done" else errors)[name] = value
 
     try:
-        for name, function in workers.items():
-            conn = connect()
-            connections.append(conn)
-            conn.execute("SET deadlock_timeout = '50ms'")  # needs a superuser; test databases have one
-            pids[name] = conn.execute("SELECT pg_backend_pid()").fetchone()[0]
-            running[name] = Worker(name, lambda pause, f=function, c=conn: f(SteppedConnection(c, pause)), 10.0)
+        for name in names:
+            running[name] = Worker(name, run.target(name), 30.0)
             advance(name)  # stops before the first statement, so nothing has happened yet
 
-        while len(results) + len(errors) < len(workers):
-            options = [name for name in workers if name in next_sql and name not in blocked]
+        while len(results) + len(errors) < len(names):
+            options = [name for name in names if name in next_sql and name not in blocked]
             if options:
                 position = len(choices)
-                name = prefix[position] if position < len(prefix) else options[0]
+                if position < len(prefix):
+                    name = prefix[position]
+                    if name not in options:
+                        raise RuntimeError("the code under test did not repeat the same steps")
+                elif choices and choices[-1][0] in options:
+                    name = choices[-1][0]  # keep going: switching would cost a preemption
+                else:
+                    name = options[0]
                 choices.append((name, options))
                 steps.append((name, next_sql[name]))
                 advance(name)
             # A commit or an abort may have released a waiting worker; let it move on.
-            for name in [n for n in workers if n in blocked]:
-                if not waits(name):
+            for name in [n for n in names if n in blocked]:
+                if not run.waits(name):
                     advance(name)
     finally:
         for _ in range(2):
             for worker in running.values():
                 with contextlib.suppress(Exception):
                     worker.finish()
-        for conn in connections:
-            conn.close()
+        run.close()
 
-    broken = bool(errors) or not invariant(control, results)
-    return choices, Failure(steps, errors) if broken else None
+    broken = bool(errors) or not check(results)
+    return choices, Failure(steps, errors, _preemptions(choices)) if broken else None

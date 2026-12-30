@@ -90,8 +90,15 @@ def test_explorer_finds_the_bug_and_clears_the_fix(connect, scenario, broken, fi
     before = scenario(connect, broken)
     after = scenario(connect, fixed)
     print(f"\nbroken: {len(before.failures)} of {before.schedules} schedules fail")
-    print(before.failures[0] if before.failures else "")
+    print(before.simplest if before.failures else "")
     print(f"fixed: {len(after.failures)} of {after.schedules} schedules fail")
 
     assert before.failures
     assert not after.failures, str(after.failures[0])
+
+
+@pytest.mark.parametrize(("scenario", "broken", "fixed"), SCENARIOS)
+def test_two_preemptions_are_enough_for_these_bugs(connect, scenario, broken, fixed, monkeypatch):
+    monkeypatch.setitem(globals(), "explore", partial(explore, max_preemptions=2))
+    assert scenario(connect, broken).failures
+    assert not scenario(connect, fixed).failures
