@@ -40,14 +40,17 @@ class SteppedConnection:
     @contextlib.contextmanager
     def transaction(self):
         self._aborted = False
-        with self._conn.transaction():
-            try:
-                yield
-            except Exception:
-                if not self._aborted:
-                    self._pause("ROLLBACK")  # the locks are held until it runs
-                raise
-            self._pause("COMMIT")
+        try:
+            with self._conn.transaction():
+                try:
+                    yield
+                except Exception:
+                    if not self._aborted:
+                        self._pause("ROLLBACK")  # the locks are held until it runs
+                    raise
+                self._pause("COMMIT")
+        finally:
+            self._aborted = False  # a failed savepoint leaves the outer transaction usable
 
 
 @dataclass
@@ -109,8 +112,13 @@ def explore(
     invariant: Callable[[Any, dict[str, Any]], bool],
     limit: int = 5000,
     max_preemptions: int | None = None,
+    allowed_errors: tuple[type[BaseException], ...] = (),
 ) -> Report:
-    """Run the schedules of psycopg workers and report those that raise or break ``invariant``."""
+    """Run the schedules of psycopg workers and report those that raise or break ``invariant``.
+
+    A worker that raises one of ``allowed_errors`` (a serialization failure the application
+    would retry, say) does not fail the schedule. It is missing from the invariant's results.
+    """
     control = connect()
     return search(
         names=list(workers),
@@ -119,10 +127,11 @@ def explore(
         check=lambda results: invariant(control, results),
         limit=limit,
         max_preemptions=max_preemptions,
+        allowed_errors=allowed_errors,
     )
 
 
-def search(names, setup, start, check, limit=5000, max_preemptions=None) -> Report:
+def search(names, setup, start, check, limit=5000, max_preemptions=None, allowed_errors=()) -> Report:
     """Depth-first search over schedules. ``start()`` returns the adapter for one run."""
     report = Report()
     pending: list[list[str]] = [[]]
@@ -132,7 +141,7 @@ def search(names, setup, start, check, limit=5000, max_preemptions=None) -> Repo
             break
         prefix = pending.pop()
         setup()
-        choices, failure = _run(names, start(), check, prefix)
+        choices, failure = _run(names, start(), check, prefix, allowed_errors)
         report.schedules += 1
         if failure:
             report.failures.append(failure)
@@ -158,7 +167,7 @@ def _preemptions(choices) -> int:
     )
 
 
-def _run(names, run, check, prefix):
+def _run(names, run, check, prefix, allowed_errors):
     running, next_sql = {}, {}
     results: dict[str, Any] = {}
     errors: dict[str, BaseException] = {}
@@ -208,5 +217,6 @@ def _run(names, run, check, prefix):
                     worker.finish()
         run.close()
 
-    broken = bool(errors) or not check(results)
+    unexpected = any(not isinstance(error, allowed_errors) for error in errors.values())
+    broken = unexpected or not check(results)
     return choices, Failure(steps, errors, _preemptions(choices)) if broken else None

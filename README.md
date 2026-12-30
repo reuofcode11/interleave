@@ -10,6 +10,23 @@ two workers run, so each bug happens **every time**, and each fix can be checked
 It works two ways: you write the order by hand, or the **explorer tries every order** and
 tells you which one breaks your code.
 
+## Why not just run it many times?
+
+The broken versions, with both workers started at the same moment 1000 times (one measurement
+on a GitHub Codespace; the numbers change from machine to machine and run to run):
+
+| Bug | Fails by chance | Explorer: failing schedules, the same on every run |
+|---|---|---|
+| Stale worker, no check | **2 of 1000** | 1 of 5 |
+| Stale worker, check then write | **7 of 1000** | 3 of 25 |
+| Overwritten verdict | 13 of 1000 | 3 of 20 |
+| Deadlock | 773 of 1000 | 4 of 12 |
+| Double claim | 993 of 1000 | 12 of 14 |
+
+A test that fails twice in a thousand runs is one that passes when it matters. Some bugs, like
+the last two, show up without any tool. The fixed versions failed 0 of 1000 times. To measure on
+your machine: `python examples/by_chance.py 1000`.
+
 ## On Apache Airflow code
 
 [apache/airflow#79497](https://github.com/apache/airflow/pull/79497) (open when this was run, at
@@ -87,6 +104,10 @@ print(report.failures[0])  # the exact statements, in the order that broke it
 | Stale worker, check then write | 3 of 25 | 0 of 5 |
 | Verdict, row lock | 3 of 20 | 0 of 9 |
 | Verdict, conditional write | 3 of 20 | 0 of 20 |
+
+Under `SERIALIZABLE`, Postgres refusing a transaction is not a bug: pass
+`allowed_errors=(psycopg.errors.SerializationFailure,)` and only other errors, or a broken
+invariant, fail a schedule.
 
 The deadlock scenario is found the same way. When a worker waits on a lock, the explorer
 learns it from Postgres (`pg_blocking_pids`) instead of guessing from a timeout, and

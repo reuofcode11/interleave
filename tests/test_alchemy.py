@@ -42,3 +42,19 @@ def test_lost_update_is_found_and_the_row_lock_clears_it(engine):
     fixed = _increments(engine, lock="FOR UPDATE")
     assert fixed.schedules > 1
     assert not fixed.failures, str(fixed.failures[0])
+
+
+def test_a_rollback_is_its_own_step(engine):
+    def setup():
+        with engine.begin() as conn:
+            conn.execute(text("DROP TABLE IF EXISTS counter"))
+            conn.execute(text("CREATE TABLE counter (n int)"))
+            conn.execute(text("INSERT INTO counter VALUES (0)"))
+
+    def give_up():
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE counter SET n = n + 1"))
+            raise ValueError("changed my mind")
+
+    report = explore(engine, setup, {"A": give_up}, lambda results: True, tables=("counter",))
+    assert [sql for _, sql in report.failures[0].steps] == ["UPDATE counter", "ROLLBACK"]

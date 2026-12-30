@@ -2,6 +2,7 @@
 
 from functools import partial
 
+import psycopg
 import pytest
 
 from interleave import jobs, runs
@@ -126,3 +127,41 @@ def test_a_rollback_is_its_own_step(connect):
 
     report = explore(connect, _one_job, {"A": give_up}, invariant=lambda conn, results: True)
     assert [sql for _, sql in report.failures[0].steps] == ["SELECT 1", "ROLLBACK"]
+
+
+def test_the_outer_rollback_is_a_step_after_a_savepoint_failed(connect):
+    def carry_on(conn):
+        with conn.transaction():
+            conn.execute("SELECT 1")
+            try:
+                with conn.transaction():
+                    conn.execute("SELECT 1/0")
+            except Exception:
+                pass  # only the savepoint is lost; the outer transaction still holds its locks
+            raise ValueError("changed my mind")
+
+    report = explore(connect, _one_job, {"A": carry_on}, invariant=lambda conn, results: True)
+    assert [sql for _, sql in report.failures[0].steps] == ["SELECT 1", "SELECT 1/0", "ROLLBACK"]
+
+
+def test_an_allowed_error_is_not_a_failure(connect):
+    def increment(conn):
+        conn.execute("SET default_transaction_isolation = 'serializable'")
+        with conn.transaction():
+            attempts = _value(conn, "SELECT attempts FROM jobs")
+            conn.execute("UPDATE jobs SET attempts = %s", (attempts + 1,))
+
+    def run(**options):
+        return explore(
+            connect,
+            setup=_one_job,
+            workers={"A": increment, "B": increment},
+            # Every increment that was not refused must be counted.
+            invariant=lambda conn, results: _value(conn, "SELECT attempts FROM jobs") == len(results),
+            **options,
+        )
+
+    assert run().failures  # without the option, Postgres refusing a transaction looks like a bug
+    report = run(allowed_errors=(psycopg.errors.SerializationFailure,))
+    assert report.complete
+    assert not report.failures, str(report.failures[0])
