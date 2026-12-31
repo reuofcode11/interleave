@@ -10,6 +10,11 @@ two workers run, so each bug happens **every time**, and each fix can be checked
 It works two ways: you write the order by hand, or the **explorer tries every order, or every
 order within a bound,** and tells you which one breaks your code.
 
+**Used on a real pull request:** I reported a race in
+[apache/airflow#79497](https://github.com/apache/airflow/pull/79497); the author added the guard I
+suggested, and the explorer finds no failing schedule on that commit, within the bounds
+[below](#on-apache-airflow-code).
+
 ## Why not just run it many times?
 
 The broken versions, run 1000 times without the explorer. Each worker starts at the same moment,
@@ -66,6 +71,12 @@ B decides from the run state it read before A committed. With the fix I suggeste
 |---|---|---|
 | Explorer (at most 2 preemptions, `dag_run` and `task_instance` only): run not failed | 28 of 30 | 0 of 46 |
 | Both sweeps started at the same moment, 1000 times | 1000 of 1000 (`success`) | 0 of 1000 |
+
+**Update:** the author of the pull request added this guard in commit
+[`d81c46e`](https://github.com/apache/airflow/pull/79497/commits/d81c46e6fac1e837e45b3646a77a367e033192c8).
+Run on that commit, unmodified, the explorer found 0 of 46 schedules leaving the run not failed
+(same bounds), and 0 of 1000 simultaneous starts did. The pull request was not merged when this
+was written.
 
 This race does **not** need the explorer to be triggered: starting both sweeps together hits it
 every time. What the explorer adds here is the exact order of statements, the same on every run,
