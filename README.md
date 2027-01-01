@@ -247,4 +247,4 @@ Set `DATABASE_URL` to use another database. The tests drop and recreate the tabl
 Systematically exploring interleavings is an established testing idea; this is a compact
 implementation of it for SQL, for learning and demonstration.
 
-
+Built by me, with minor AI assistance. Tests and measurements run on my own Codespaces.
